@@ -7,6 +7,20 @@ local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local Debris = game:GetService("Debris")
 
+local KNIFE_ATTACKS = {
+	Slash = {
+		damage = 40, interval = 0.6, range = 6,
+		windup = 0.09, impact = 0.19, duration = 0.48,
+		yaw = 60, pitch = 24, yawStep = 6, pitchStep = 6,
+	},
+	Stab = {
+		damage = 120, interval = 1.5, range = 5,
+		windup = 0.20, impact = 0.27, duration = 0.49,
+		yaw = 6, pitch = 6, yawStep = 3, pitchStep = 3,
+	},
+}
+type KnifeAttack = typeof(KNIFE_ATTACKS.Slash)
+
 -- Order controls the default Backpack hotbar order.
 type WeaponConfig = {
 	name: string, weight: number, damage: number, interval: number, range: number, grip: CFrame,
@@ -40,7 +54,8 @@ local WEAPONS: { WeaponConfig } = {
 		muzzle = Vector3.new(0, 0.13, -3.56),
 	},
 	{
-		name = "BasicKnife", weight = 10, damage = 40, interval = 0.6, range = 6,
+		name = "BasicKnife", weight = 10, damage = KNIFE_ATTACKS.Slash.damage,
+		interval = KNIFE_ATTACKS.Slash.interval, range = KNIFE_ATTACKS.Slash.range,
 		melee = true, grip = CFrame.new(0, -0.12, 0),
 	},
 	{
@@ -60,7 +75,6 @@ type MagazineState = {
 
 local DEBUG_GUN = false
 local DEBUG_DAMAGE = false
-local KNIFE_IMPACT_TIME = 0.17
 local MAX_CAMERA_DISTANCE = 140
 local CAMERA_POSITION_SLACK = 8
 local MAX_MUZZLE_DISTANCE = 9
@@ -72,6 +86,11 @@ local SPIN_COST = 10
 local DUPLICATE_REFUND = 5
 local SPIN_DURATION = 2.8
 local SPIN_COMPLETION_GRACE = 8
+local SKIN_COST = 15
+local SKIN_DUPLICATE_REFUND = 7
+local SKIN_DRAW_COOLDOWN = 0.8
+local ENABLE_TEST_ALL_SKINS = true
+local ENABLE_TEST_ALL_WEAPONS = true
 local ENABLE_TEST_COINS = true
 local TEST_COIN_AMOUNT = 100
 local TEST_COIN_COOLDOWN = 0.75
@@ -84,11 +103,20 @@ type PendingSpin = {
 }
 local spinRandom = Random.new()
 local ownedWeapons: { [Player]: { [string]: boolean } } = {}
+type SkinState = {
+	owned: { [string]: boolean },
+	equipped: { [string]: string },
+	nextDrawAt: number,
+}
+local playerSkins: { [Player]: SkinState } = {}
+local skinRandom = Random.new()
 local pendingSpins: { [Player]: PendingSpin } = {}
 local lastCompletedSpin: { [Player]: number } = {}
 local nextSpinId = 0
 local nextTestGrantAt: { [Player]: number } = {}
 
+local skinTemplate = script.Parent:WaitForChild("WeaponSkins")
+local WeaponSkins = require(skinTemplate)
 local clientTemplate = script.Parent:WaitForChild("GunClient")
 local rouletteTemplate = script.Parent:WaitForChild("WeaponRouletteClient")
 local roulette = Instance.new("RemoteFunction")
@@ -96,8 +124,18 @@ roulette.Name = "WeaponRoulette"
 roulette:SetAttribute("Cost", SPIN_COST)
 roulette:SetAttribute("DuplicateRefund", DUPLICATE_REFUND)
 roulette:SetAttribute("Duration", SPIN_DURATION)
+skinTemplate:Clone().Parent = roulette
+local skinRemote = Instance.new("RemoteFunction")
+skinRemote.Name = "SkinRoulette"
+skinRemote:SetAttribute("Cost", SKIN_COST)
+skinRemote:SetAttribute("DuplicateRefund", SKIN_DUPLICATE_REFUND)
+skinRemote:SetAttribute("TestAllSkinsEnabled", ENABLE_TEST_ALL_SKINS and RunService:IsStudio())
+skinRemote.Parent = roulette
+
+local weaponNames: { [string]: boolean } = {}
 local totalWeight = 0
 for _, config in WEAPONS do
+	weaponNames[config.name] = true
 	totalWeight += config.weight
 	roulette:SetAttribute(config.name, config.weight)
 end
@@ -264,7 +302,14 @@ local function createWeapon(config: WeaponConfig): Tool
 	fireEvent.Name = "FireEvent"
 	fireEvent.Parent = tool
 
-	if not config.melee then
+	if config.melee then
+		for name, attack in KNIFE_ATTACKS do
+			tool:SetAttribute(name .. "Interval", attack.interval)
+			tool:SetAttribute(name .. "Windup", attack.windup)
+			tool:SetAttribute(name .. "Impact", attack.impact)
+			tool:SetAttribute(name .. "Duration", attack.duration)
+		end
+	else
 		-- Attributes are replicated for presentation. The server uses config and magazine state.
 		tool:SetAttribute("Automatic", config.automatic)
 		tool:SetAttribute("AimRayLength", config.range + MAX_CAMERA_DISTANCE + MAX_MUZZLE_DISTANCE)
@@ -712,92 +757,161 @@ local function handleShot(player: Player, tool: Tool, config: WeaponConfig, stat
 	tool.ShotFeedback:FireClient(player, didDamage, impactPositions)
 end
 
-local function handleKnifeAttack(player: Player, tool: Tool, config: WeaponConfig)
+local function applyKnifeHit(player: Player, tool: Tool, config: WeaponConfig, attack: KnifeAttack,
+	character: Model, root: BasePart, aimDirection: Vector3?)
+	local forward = root.CFrame.LookVector
+	local flat = Vector3.new(forward.X, 0, forward.Z)
+	local target: Humanoid? = nil
+	local targetPart = "-"
+	local closest = math.huge
+	if flat.Magnitude > 0.01 and (not aimDirection or isForward(root, aimDirection)) then
+		local direction = aimDirection or flat.Unit
+		local up = math.abs(direction.Y) > 0.98 and Vector3.zAxis or WORLD_UP
+		local basis = CFrame.lookAlong(root.Position, direction, up)
+		local params = getShotParams(character)
+		for yaw = -attack.yaw, attack.yaw, attack.yawStep do
+			for pitch = -attack.pitch, attack.pitch, attack.pitchStep do
+				local ray = (basis * CFrame.Angles(0, math.rad(yaw), 0)
+					* CFrame.Angles(math.rad(pitch), 0, 0)).LookVector
+				local hit = workspace:Raycast(root.Position, ray * attack.range, params)
+				if hit and hit.Distance < closest then
+					local candidate = getHumanoidFromHit(hit.Instance)
+					local candidateRoot = candidate and candidate.RootPart
+					-- A stab requires both the impact and the target's root to be in reach.
+					local inRange = not aimDirection
+						or (candidateRoot and (candidateRoot.Position - root.Position).Magnitude <= attack.range)
+					if candidate and candidate.Health > 0 and inRange then
+						target = candidate
+						targetPart = hit.Instance.Name
+						closest = hit.Distance
+					end
+				end
+			end
+		end
+	end
+
+	local didDamage = false
+	if target then
+		local before = target.Health
+		local protected = DEBUG_DAMAGE and hasForceField(target)
+		local modelName = target.Parent and target.Parent.Name or "-"
+		target:TakeDamage(attack.damage)
+		didDamage = target.Health < before
+		logDamage(config, targetPart, modelName, false, attack.damage, before, target.Health, true, protected,
+			didDamage and "applied" or (protected and "force_field" or "health_unchanged"))
+	else
+		logDamage(config, "-", "-", false, 0, 0, 0, false, false, "no_visible_target")
+	end
+	tool.ShotFeedback:FireClient(player, didDamage, {})
+end
+
+local function handleKnifeAttack(player: Player, tool: Tool, config: WeaponConfig, mode, direction)
+	if mode ~= "Slash" and mode ~= "Stab" then
+		return
+	end
+	local stabbing = mode == "Stab"
+	local aimDirection: Vector3? = nil
+	if stabbing then
+		if not finiteVector(direction) or math.abs(direction.Magnitude - 1) > 0.02 then
+			return
+		end
+		aimDirection = direction.Unit
+	end
+
 	local character = player.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local root = humanoid and humanoid.RootPart
 	if not character or tool.Parent ~= character or not humanoid or humanoid.Health <= 0 or not root then
 		return
 	end
+	local attack = KNIFE_ATTACKS[mode]
 	local now = os.clock()
 	if now < (nextShotAt[player] or 0) then
 		return
 	end
-	nextShotAt[player] = now + config.interval
-
+	nextShotAt[player] = now + attack.interval
 
 	local shoulder = character:FindFirstChild("RightShoulder", true) or character:FindFirstChild("Right Shoulder", true)
+	local elbow = character:FindFirstChild("RightElbow", true)
 	local grip = getGrip(character, tool.Handle)
-	local function animateJoint(joint: JointInstance, property: string, windup: CFrame, cut: CFrame)
-		local rest = joint[property]
-		TweenService:Create(joint, TweenInfo.new(0.07, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-			{ [property] = rest * windup }):Play()
-		task.delay(0.07, function()
-			if joint.Parent and tool.Parent == character then
-				TweenService:Create(joint, TweenInfo.new(0.10, Enum.EasingStyle.Quad, Enum.EasingDirection.In),
-					{ [property] = rest * cut }):Play()
-			end
-		end)
-		task.delay(KNIFE_IMPACT_TIME, function()
-			if joint.Parent then
-				TweenService:Create(joint, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-					{ [property] = rest }):Play()
-			end
-		end)
-	end
-	if shoulder and shoulder:IsA("Motor6D") then
-		animateJoint(shoulder, "C0", CFrame.Angles(math.rad(-32), 0, math.rad(17)),
-			CFrame.Angles(math.rad(-66), math.rad(-29), math.rad(-24)))
-	end
-	if grip then
-		animateJoint(grip, "C1", CFrame.Angles(0, math.rad(-17), math.rad(23)),
-			CFrame.Angles(math.rad(16), math.rad(27), math.rad(-46)))
-	end
-	task.delay(KNIFE_IMPACT_TIME, function()
-		if player.Character ~= character or tool.Parent ~= character or humanoid.Health <= 0 or root.Parent ~= character
-			or (grip and getGrip(character, tool.Handle) ~= grip) then
+	local shoulderRest = shoulder and shoulder:IsA("Motor6D") and shoulder.C0 or nil
+	local elbowRest = elbow and elbow:IsA("Motor6D") and elbow.C0 or nil
+	local gripRest = grip and grip.C1
+	-- Apply the shoulder rotation in torso space. The Animator still drives Transform.
+	local windup = stabbing and CFrame.Angles(math.rad(-27), 0, math.rad(19))
+		or CFrame.Angles(math.rad(104), math.rad(28), math.rad(51))
+	local strike = stabbing and CFrame.Angles(math.rad(92), math.rad(-12), math.rad(-9))
+		or CFrame.Angles(math.rad(53), math.rad(-26), math.rad(-67))
+	local elbowWindup = CFrame.Angles(math.rad(-65), 0, 0)
+	local elbowStrike = CFrame.Angles(math.rad(stabbing and -6 or -20), 0, 0)
+	local impactApplied = false
+	local frameConnection: RBXScriptConnection
+	local parentConnection: RBXScriptConnection
+	local finished = false
+	local function finish()
+		if finished then
 			return
 		end
-		-- Cast a fixed cone from the character. Every ray stops at its first obstruction.
-		local params = getShotParams(character)
-		local forward = root.CFrame.LookVector
-		local flat = Vector3.new(forward.X, 0, forward.Z)
-		local target
-		local targetPart = "-"
-		local closest = math.huge
-		if flat.Magnitude > 0.01 then
-			local basis = CFrame.lookAlong(root.Position, flat.Unit)
-			for yaw = -40, 40, 8 do
-				for pitch = -18, 18, 9 do
-					local direction = (basis * CFrame.Angles(0, math.rad(yaw), 0)
-						* CFrame.Angles(math.rad(pitch), 0, 0)).LookVector
-					local hit = workspace:Raycast(root.Position, direction * config.range, params)
-					if hit and hit.Distance < closest then
-						local candidate = getHumanoidFromHit(hit.Instance)
-						if candidate and candidate.Health > 0 then
-							target = candidate
-							targetPart = hit.Instance.Name
-							closest = hit.Distance
-						end
-					end
-				end
-			end
+		finished = true
+		frameConnection:Disconnect()
+		parentConnection:Disconnect()
+		if shoulderRest and shoulder.Parent then
+			shoulder.C0 = shoulderRest
 		end
+		if elbowRest and elbow.Parent then
+			elbow.C0 = elbowRest
+		end
+		if gripRest and grip.Parent then
+			grip.C1 = gripRest
+		end
+	end
 
-		local didDamage = false
-		if target then
-			local before = target.Health
-			local protected = DEBUG_DAMAGE and hasForceField(target)
-			local modelName = target.Parent and target.Parent.Name or "-"
-			target:TakeDamage(config.damage)
-			didDamage = target.Health < before
-			logDamage(config, targetPart, modelName, false, config.damage, before, target.Health, true, protected,
-				didDamage and "applied" or (protected and "force_field" or "health_unchanged"))
-		else
-			logDamage(config, "-", "-", false, 0, 0, 0, false, false, "no_visible_target")
+	frameConnection = RunService.Heartbeat:Connect(function()
+		if player.Character ~= character or tool.Parent ~= character or humanoid.Health <= 0 or root.Parent ~= character then
+			finish()
+			return
 		end
-		tool.ShotFeedback:FireClient(player, didDamage, {})
+		local elapsed = os.clock() - now
+		local from, to, elbowFrom, elbowTo, progress, gripBlend
+		if elapsed < attack.windup then
+			from, to = CFrame.identity, windup
+			elbowFrom, elbowTo = CFrame.identity, elbowWindup
+			progress = TweenService:GetValue(elapsed / attack.windup, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+			gripBlend = 0
+		elseif elapsed < attack.impact then
+			from, to = windup, strike
+			elbowFrom, elbowTo = elbowWindup, elbowStrike
+			progress = (elapsed - attack.windup) / (attack.impact - attack.windup)
+			progress = progress * progress
+			gripBlend = progress
+		else
+			from, to = strike, CFrame.identity
+			elbowFrom, elbowTo = elbowStrike, CFrame.identity
+			progress = TweenService:GetValue(math.clamp((elapsed - attack.impact) / (attack.duration - attack.impact), 0, 1),
+				Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+			gripBlend = 1 - progress
+		end
+		if shoulderRest and shoulder.Parent then
+			shoulder.C0 = CFrame.new(shoulderRest.Position) * from:Lerp(to, progress) * shoulderRest.Rotation
+		end
+		if elbowRest and elbow.Parent then
+			elbow.C0 = elbowRest * elbowFrom:Lerp(elbowTo, progress)
+		end
+		if aimDirection and gripRest and grip.Parent and grip.Part0 and isForward(root, aimDirection) then
+			local up = math.abs(aimDirection.Y) > 0.98 and Vector3.zAxis or WORLD_UP
+			local blade = CFrame.lookAlong(Vector3.zero, aimDirection, up) * CFrame.Angles(-math.pi / 2, 0, 0)
+			local pivot = grip.Part0.CFrame * grip.C0
+			grip.C1 = gripRest:Lerp(blade:ToObjectSpace(pivot.Rotation) + gripRest.Position, gripBlend)
+		end
+		if not impactApplied and elapsed >= attack.impact then
+			impactApplied = true
+			applyKnifeHit(player, tool, config, attack, character, root, aimDirection)
+		end
+		if elapsed >= attack.duration then
+			finish()
+		end
 	end)
+	parentConnection = tool:GetPropertyChangedSignal("Parent"):Connect(finish)
 end
 
 local function giveWeapon(player: Player, backpack: Backpack, config: WeaponConfig)
@@ -806,10 +920,14 @@ local function giveWeapon(player: Player, backpack: Backpack, config: WeaponConf
 	end
 
 	local tool = createWeapon(config)
+	local skins = playerSkins[player]
+	local skinId = skins and skins.equipped[config.name] or "Default"
+	WeaponSkins.apply(tool, skinId)
+	tool:SetAttribute("SkinId", skinId)
 	if config.melee then
-		tool.FireEvent.OnServerEvent:Connect(function(shooter)
+		tool.FireEvent.OnServerEvent:Connect(function(shooter, mode, direction)
 			if shooter == player then
-				handleKnifeAttack(shooter, tool, config)
+				handleKnifeAttack(shooter, tool, config, mode, direction)
 			end
 		end)
 		tool.Parent = backpack
@@ -890,6 +1008,80 @@ local function getScore(player: Player): IntValue?
 		return score
 	end
 	return nil
+end
+
+local function drawSkin(): string
+	local ticket = skinRandom:NextInteger(1, 100)
+	for _, skin in WeaponSkins.catalog do
+		ticket -= skin.weight
+		if ticket <= 0 then
+			return skin.id
+		end
+	end
+	error("Invalid skin roulette weights")
+end
+
+skinRemote.OnServerInvoke = function(player: Player, action, weaponName, skinId)
+	local skins = playerSkins[player]
+	local weapons = ownedWeapons[player]
+	if player.Parent ~= Players or not skins or not weapons then
+		return "unavailable"
+	end
+
+	local status = "ready"
+	local winner = nil
+	if action == "draw" then
+		local score = getScore(player)
+		local now = os.clock()
+		if not score then
+			return "unavailable"
+		elseif now < skins.nextDrawAt then
+			return "busy"
+		elseif score.Value < SKIN_COST then
+			return "insufficient"
+		end
+
+		winner = drawSkin()
+		local duplicate = skins.owned[winner] == true
+		skins.nextDrawAt = now + SKIN_DRAW_COOLDOWN
+		skins.owned[winner] = true
+		score.Value -= SKIN_COST - (duplicate and SKIN_DUPLICATE_REFUND or 0)
+		status = duplicate and "duplicate" or "granted"
+	elseif action == "equip" then
+		if typeof(weaponName) ~= "string" or not weaponNames[weaponName] or not weapons[weaponName]
+			or typeof(skinId) ~= "string" or not skins.owned[skinId] or not WeaponSkins.byId[skinId] then
+			return "invalid_selection"
+		end
+
+		skins.equipped[weaponName] = skinId
+		local character = player.Character
+		local backpack = player:FindFirstChildOfClass("Backpack")
+		local equippedTool = character and character:FindFirstChild(weaponName)
+		local storedTool = backpack and backpack:FindFirstChild(weaponName)
+		for _, tool in pairs({ equippedTool, storedTool }) do
+			if tool:IsA("Tool") then
+				WeaponSkins.apply(tool, skinId)
+				tool:SetAttribute("SkinId", skinId)
+			end
+		end
+		status = "equipped"
+	elseif action == "test_all" then
+		if not ENABLE_TEST_ALL_SKINS or not RunService:IsStudio() then
+			return "unavailable"
+		end
+		for _, skin in WeaponSkins.catalog do
+			skins.owned[skin.id] = true
+		end
+		status = "all_granted"
+	elseif action ~= "state" then
+		return "unavailable"
+	end
+
+	return status, {
+		owned = table.clone(skins.owned),
+		equipped = table.clone(skins.equipped),
+		weapons = table.clone(weapons),
+	}, winner
 end
 
 local function settleSpin(player: Player, spin: PendingSpin): boolean
@@ -1013,6 +1205,43 @@ if ENABLE_TEST_COINS and RunService:IsStudio() then
 	testCoins.Parent = roulette
 	roulette:SetAttribute("TestCoinsEnabled", true)
 end
+if ENABLE_TEST_ALL_WEAPONS and RunService:IsStudio() then
+	local testAllWeapons = Instance.new("RemoteFunction")
+	testAllWeapons.Name = "WeaponRouletteTestAllWeapons"
+	testAllWeapons.OnServerInvoke = function(player: Player)
+		if not ENABLE_TEST_ALL_WEAPONS or not RunService:IsStudio() or player.Parent ~= Players then
+			return "unavailable"
+		end
+		if pendingSpins[player] then
+			return "busy"
+		end
+
+		local ownership = ownedWeapons[player]
+		local backpack = player:FindFirstChildOfClass("Backpack")
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if not ownership or not backpack or not character or not humanoid or humanoid.Health <= 0 then
+			return "unavailable"
+		end
+
+		-- This loop does not yield. A second request sees the Tools and ownership from the first.
+		local changed = false
+		for _, config in WEAPONS do
+			local name = config.name
+			if not backpack:FindFirstChild(name) and not character:FindFirstChild(name) then
+				giveWeapon(player, backpack, config)
+				changed = true
+			end
+			if not ownership[name] then
+				ownership[name] = true
+				changed = true
+			end
+		end
+		return changed and "granted" or "already_owned"
+	end
+	testAllWeapons.Parent = roulette
+	roulette:SetAttribute("TestAllWeaponsEnabled", true)
+end
 roulette.Parent = ReplicatedStorage
 
 local function bindPlayer(player: Player)
@@ -1021,6 +1250,7 @@ local function bindPlayer(player: Player)
 	end
 	local ownership = { BasicPistol = true }
 	ownedWeapons[player] = ownership
+	playerSkins[player] = { owned = { Default = true }, equipped = {}, nextDrawAt = 0 }
 	task.spawn(function()
 		local playerGui = player:WaitForChild("PlayerGui")
 		if player.Parent ~= Players then
@@ -1066,6 +1296,7 @@ end
 
 Players.PlayerRemoving:Connect(function(player)
 	ownedWeapons[player] = nil
+	playerSkins[player] = nil
 	pendingSpins[player] = nil
 	lastCompletedSpin[player] = nil
 	nextTestGrantAt[player] = nil

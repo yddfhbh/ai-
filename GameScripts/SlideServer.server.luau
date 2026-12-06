@@ -6,10 +6,8 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local DURATION = 0.7
 local COOLDOWN = 2
 local START_SPEED = 25
-local MIN_MOVING_SPEED = 0.8
-local MOVEMENT_SAMPLE_TIME = 0.25
 local GROUND_CONTACT_GRACE = 0.12
-local DEBUG_SLIDE = true -- Temporary: disable after the Studio test succeeds
+local DEBUG_SLIDE = true -- temporary diagnostics
 local POSE = {
 	Root = CFrame.new(0, -0.35, 0),
 	Waist = CFrame.Angles(math.rad(-16), 0, 0),
@@ -51,19 +49,13 @@ local function blockedState(humanoid: Humanoid): string?
 	return nil
 end
 
-local function grounded(root: BasePart, humanoid: Humanoid, params: RaycastParams): boolean
-	-- The prior Spherecast could miss the floor on uneven spawn positions.
-	-- A downward ray from above the root is less sensitive to starting overlaps.
-	local stance = humanoid.HipHeight + root.Size.Y / 2
-	if humanoid.RigType == Enum.HumanoidRigType.R6 then
-		local leg = humanoid.Parent and humanoid.Parent:FindFirstChild("Left Leg")
-		if leg and leg:IsA("BasePart") then
-			stance += leg.Size.Y
-		end
-	end
-	local origin = root.Position + Vector3.new(0, 0.35, 0)
-	local hit = workspace:Raycast(origin, Vector3.new(0, -(stance + 1.15), 0), params)
-	return hit ~= nil and hit.Normal.Y >= 0.55
+local function grounded(root: BasePart, params: RaycastParams): boolean
+	local hit = workspace:Raycast(
+		root.Position + Vector3.new(0, 0.5, 0),
+		Vector3.new(0, -6, 0),
+		params
+	)
+	return hit ~= nil and hit.Normal.Y >= 0.5
 end
 
 local function wallAhead(root: BasePart, direction: Vector3, distance: number, params: RaycastParams): boolean
@@ -93,12 +85,16 @@ local function finish(player: Player, reason: string)
 		if planar.Magnitude > limit then
 			root.AssemblyLinearVelocity = planar.Unit * limit + Vector3.new(0, velocity.Y, 0)
 		end
-		if root:CanSetNetworkOwnership() then
-			root:SetNetworkOwnershipAuto()
-		end
 	end
 	slide.character:SetAttribute("Sliding", false)
-	log(player, "Finished: " .. reason)
+	if slide.startPosition then
+        local delta = root.Position - slide.startPosition
+        local moved = flat(delta).Magnitude
+        log(player, ("SlideDiagnostic: moved=%.2f studs, joints=%d"):format(
+            moved, slide.jointCount or -1
+        ))
+    end
+    log(player, "Finished: " .. reason)
 end
 
 remote.OnServerEvent:Connect(function(player, requestedDirection)
@@ -142,56 +138,27 @@ remote.OnServerEvent:Connect(function(player, requestedDirection)
 	params.RespectCanCollide = true
 	params.IgnoreWater = true
 
-	local direction: Vector3? = nil
+	-- The client checks movement input. The server checks direction, ground, and velocity.
+	if not hint then
+		log(player, "Rejected: InvalidDirection")
+		return
+	end
+
+	local direction = hint
 	local currentVelocity = root.AssemblyLinearVelocity
-	local deadline = now + MOVEMENT_SAMPLE_TIME
-	local lastGrounded = false
-	local lastSpeed = 0
-	local lastMatch = false
-	repeat
-		if player.Character ~= character or not root:IsDescendantOf(workspace) then
-			log(player, "Rejected: InvalidCharacter")
-			return
-		end
-		local reason = blockedState(humanoid)
-		if reason then
-			log(player, "Rejected: " .. reason)
-			return
-		end
-		currentVelocity = root.AssemblyLinearVelocity
-		lastGrounded = math.abs(currentVelocity.Y) < 7 and grounded(root, humanoid, params)
-		local movement = flat(currentVelocity)
-		lastSpeed = movement.Magnitude
-		local serverInput = flat(humanoid.MoveDirection)
-		if lastGrounded and hint then
-			local velocityAligned = lastSpeed >= MIN_MOVING_SPEED
-				and movement.Unit:Dot(hint) >= 0.25
-			local inputAligned = serverInput.Magnitude >= 0.25
-				and serverInput.Unit:Dot(hint) >= 0.45
-			lastMatch = velocityAligned or inputAligned
-			if lastMatch then
-				direction = hint
-				break
-			end
-		end
-		if os.clock() >= deadline then
-			break
-		end
-		RunService.Heartbeat:Wait()
-	until false
 
-	log(player, ("Sample Grounded=%s Speed=%.2f DirectionAligned=%s Hint=%s"):format(
-		tostring(lastGrounded), lastSpeed, tostring(lastMatch), tostring(hint ~= nil)))
-	if not direction then
-		log(player, "Rejected: " .. (not hint and "InvalidDirection"
-			or not lastGrounded and "InAir" or "NotMovingOrWrongDirection"))
+	if not grounded(root, params) then
+		log(player, "Rejected: InAir")
 		return
 	end
 
-	if not root:CanSetNetworkOwnership() then
-		log(player, "Rejected: NetworkOwnership")
+	if math.abs(currentVelocity.Y) > 12 then
+		log(player, "Rejected: VerticalMovement")
 		return
 	end
+
+	log(player, "Movement validation passed")
+
 	if wallAhead(root, direction, 1.1, params) then
 		log(player, "Rejected: WallAhead")
 		return
@@ -202,7 +169,7 @@ remote.OnServerEvent:Connect(function(player, requestedDirection)
 		return
 	end
 
-	root:SetNetworkOwner(nil)
+	-- Keep the player's normal network ownership.
 	local attachment = Instance.new("Attachment")
 	attachment.Name = "SlideAttachment"
 	attachment.Parent = root
@@ -216,7 +183,7 @@ remote.OnServerEvent:Connect(function(player, requestedDirection)
 	velocity.PlaneVelocity = Vector2.new(direction.X, direction.Z) * START_SPEED
 	velocity.ForceLimitsEnabled = true
 	velocity.ForceLimitMode = Enum.ForceLimitMode.Magnitude
-	velocity.MaxForce = root.AssemblyMass * 240
+	velocity.MaxForce = root.AssemblyMass * 800
 	velocity.Parent = root
 	root.AssemblyLinearVelocity = direction * START_SPEED + Vector3.new(0, currentVelocity.Y, 0)
 
@@ -233,10 +200,23 @@ remote.OnServerEvent:Connect(function(player, requestedDirection)
 		velocity = velocity, direction = direction, startedAt = now, lastGroundedAt = now, params = params, joints = joints,
 	}
 	nextSlideAt[player] = now + COOLDOWN
-	character:SetAttribute("Sliding", true)
+	local trackedSlide = active[player]
+    if trackedSlide then
+        trackedSlide.startPosition = root.Position
+        local jointCount = 0
+        for _ in joints do
+            jointCount += 1
+        end
+        trackedSlide.jointCount = jointCount
+        log(player, ("SlideDiagnostic: startSpeed=%.2f joints=%d"):format(
+            flat(root.AssemblyLinearVelocity).Magnitude, jointCount
+        ))
+    end
+    character:SetAttribute("Sliding", true)
 	log(player, "Started")
 end)
 remote.Parent = ReplicatedStorage
+print("[Slide] SlideServer v4 ready")
 
 RunService.Heartbeat:Connect(function(deltaTime)
 	local now = os.clock()
@@ -254,7 +234,7 @@ RunService.Heartbeat:Connect(function(deltaTime)
 				reason = "Jump"
 			elseif wallAhead(slide.root, slide.direction, math.clamp(speed * deltaTime + 0.35, 0.55, 2), slide.params) then
 				reason = "Wall"
-			elseif grounded(slide.root, slide.humanoid, slide.params) then
+			elseif grounded(slide.root, slide.params) then
 				slide.lastGroundedAt = now
 			elseif now - slide.lastGroundedAt >= GROUND_CONTACT_GRACE then
 				reason = "InAir"

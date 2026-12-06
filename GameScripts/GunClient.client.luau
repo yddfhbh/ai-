@@ -2,6 +2,7 @@
 -- Handles camera aim, ADS, first-person presentation, recoil, and HUD.
 
 local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local Debris = game:GetService("Debris")
@@ -16,6 +17,8 @@ local HAS_SCOPE = tool:GetAttribute("Scoped") == true
 local reloadEvent = not IS_MELEE and tool:WaitForChild("ReloadEvent")
 local aimEvent = not IS_MELEE and tool:WaitForChild("AimEvent")
 local shotFeedback = tool:WaitForChild("ShotFeedback")
+local roulette = ReplicatedStorage:WaitForChild("WeaponRoulette")
+local WeaponSkins = require(roulette:WaitForChild("WeaponSkins"))
 
 local MAGAZINE_CAPACITY = tool:GetAttribute("MagazineCapacity") or 0
 local RELOAD_TIME = tool:GetAttribute("ReloadTime") or 0
@@ -65,10 +68,8 @@ local VIEWMODEL_POSES = {
 		muzzle = Vector3.new(0, 0.06, -1.70),
 	},
 	BasicKnife = {
-		-- In the old pose the upward blade filled the screen. Point it forward
-		-- and keep it below/right of the center, like a held FPS combat knife.
-		hip = CFrame.new(0.63, -0.57, -1.72)
-			* CFrame.Angles(math.rad(-72), math.rad(-7), math.rad(-26)),
+		hip = CFrame.new(0.70, -0.56, -1.87)
+			* CFrame.Angles(math.rad(-69), 0, math.rad(-17)),
 	},
 	BasicSniper = {
 		hip = CFrame.new(0.47, -0.34, -2.05),
@@ -84,8 +85,10 @@ local equipped = false
 local aiming = false
 local aimAlpha = 0
 local recoil = 0
-local swingStartedAt = -math.huge
-local nextSwingAt = 0
+local knifeMode: string? = nil
+local knifeAim: Vector3? = nil
+local knifeStartedAt = -math.huge
+local nextKnifeAttackAt = 0
 local reloadPose = 0
 local nextReloadRequestAt = 0
 local originalFov = HIP_FOV
@@ -426,9 +429,6 @@ local function buildKnifeViewmodel(model: Model): BasePart
 	local handle = makeVisualPart("Handle", Vector3.new(0.16, 0.37, 0.16),
 		CFrame.identity, dark, Enum.Material.SmoothPlastic)
 	handle.Parent = model
-	-- Do not put an isolated, near-camera white hand cube into the viewmodel.
-	-- The first-person model renders only the knife; the real R15 arm is hidden
-	-- locally while the knife is visible and restored on unequip.
 	makeVisualPart("Guard", Vector3.new(0.29, 0.06, 0.14),
 		CFrame.new(0, 0.20, 0), steel, Enum.Material.Metal).Parent = model
 	makeVisualPart("Blade", Vector3.new(0.19, 0.59, 0.05),
@@ -538,26 +538,80 @@ local function isSliding(): boolean
 	return character ~= nil and character:GetAttribute("Sliding") == true
 end
 
--- Small camera-relative arc: preparation -> slash -> recovery, without spinning
--- the handle into the camera. Server-side melee timing/damage is unchanged.
-local KNIFE_WINDUP = CFrame.new(0.13, 0.10, 0.04)
-	* CFrame.Angles(math.rad(3), math.rad(8), math.rad(24))
-local KNIFE_CUT = CFrame.new(-0.32, -0.12, -0.10)
-	* CFrame.Angles(math.rad(-18), math.rad(-12), math.rad(-37))
+local KNIFE_POSES = {
+	Slash = {
+		ready = CFrame.new(1.10, 0.34, -2.02) * CFrame.Angles(math.rad(-62), 0, math.rad(-65)),
+		hit = CFrame.new(-0.21, -0.26, -2.39) * CFrame.Angles(math.rad(-76), 0, math.rad(72)),
+		follow = CFrame.new(-1.05, -0.72, -2.02) * CFrame.Angles(math.rad(-66), 0, math.rad(102)),
+	},
+	Stab = {
+		ready = CFrame.new(0.43, -0.49, -1.53) * CFrame.Angles(math.rad(-79), 0, math.rad(-12)),
+		hit = CFrame.new(0.045, -0.07, -2.81) * CFrame.Angles(math.rad(-95), 0, math.rad(3)),
+	},
+}
 
-local function getKnifeSwing(elapsed: number): CFrame
-	local from, to, progress
-	if elapsed < 0.07 then
-		from, to, progress = CFrame.identity, KNIFE_WINDUP, elapsed / 0.07
-	elseif elapsed < 0.17 then
-		from, to, progress = KNIFE_WINDUP, KNIFE_CUT, (elapsed - 0.07) / 0.10
-	elseif elapsed < 0.35 then
-		from, to, progress = KNIFE_CUT, CFrame.identity, (elapsed - 0.17) / 0.18
-	else
-		return CFrame.identity
+local function getKnifePose(elapsed: number): CFrame
+	local mode = knifeMode
+	if not mode then
+		return pose.hip
 	end
-	return from:Lerp(to, TweenService:GetValue(math.clamp(progress, 0, 1), Enum.EasingStyle.Quad,
-		elapsed >= 0.07 and elapsed < 0.17 and Enum.EasingDirection.In or Enum.EasingDirection.Out))
+	local duration = tool:GetAttribute(mode .. "Duration")
+	if elapsed >= duration then
+		return pose.hip
+	end
+	local motion = KNIFE_POSES[mode]
+	local windup = tool:GetAttribute(mode .. "Windup")
+	local impact = tool:GetAttribute(mode .. "Impact")
+	if elapsed < windup then
+		local progress = TweenService:GetValue(elapsed / windup, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+		return pose.hip:Lerp(motion.ready, progress)
+	elseif elapsed < impact then
+		local progress = (elapsed - windup) / (impact - windup)
+		return motion.ready:Lerp(motion.hit, progress * progress)
+	end
+
+	local progress = (elapsed - impact) / (duration - impact)
+	local from = motion.hit
+	if motion.follow then
+		local followFraction = 0.23
+		if progress < followFraction then
+			local follow = TweenService:GetValue(progress / followFraction, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+			return from:Lerp(motion.follow, follow)
+		end
+		from = motion.follow
+		progress = (progress - followFraction) / (1 - followFraction)
+	end
+	return from:Lerp(pose.hip, TweenService:GetValue(progress, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut))
+end
+
+local function startKnifeAttack(mode: string)
+	local character = player.Character
+	local rouletteGui = playerGui:FindFirstChild("WeaponRouletteGui")
+	local root = activeHumanoid and activeHumanoid.RootPart
+	local camera = workspace.CurrentCamera
+	if not equipped or not root or not camera or not character or tool.Parent ~= character
+		or isRouletteBlockingInput() or (rouletteGui and rouletteGui:GetAttribute("PointerOverLauncher") == true) then
+		return
+	end
+	local now = os.clock()
+	if now < nextKnifeAttackAt then
+		return
+	end
+
+	local direction: Vector3? = nil
+	if mode == "Stab" then
+		local ray = getAimRay(camera, camera.ViewportSize / 2)
+		local coins = workspace:FindFirstChild("Coins")
+		aimParams.FilterDescendantsInstances = coins and { character, coins } or { character }
+		local hit = workspace:Raycast(ray.Origin, ray.Direction * 128, aimParams)
+		local offset = (hit and hit.Position or ray.Origin + ray.Direction * 128) - root.Position
+		direction = offset.Magnitude > 0.01 and offset.Unit or ray.Direction
+	end
+	nextKnifeAttackAt = now + tool:GetAttribute(mode .. "Interval")
+	knifeStartedAt = now
+	knifeMode = mode
+	knifeAim = direction or camera.CFrame.LookVector
+	fireEvent:FireServer(mode, direction)
 end
 
 local function updateAim(camera: Camera, screenPosition: Vector2, deltaTime: number, canFire: boolean, sliding: boolean)
@@ -736,6 +790,17 @@ local function updatePresentation(deltaTime: number)
 	local screenPosition = getAimPosition(camera, firstPerson or scoped or IS_MELEE)
 	if not blocked and not IS_MELEE then
 		updateAim(camera, screenPosition, deltaTime, not reloading and rounds > 0, sliding)
+	elseif knifeMode and knifeAim and not blocked
+		and os.clock() - knifeStartedAt < tool:GetAttribute(knifeMode .. "Impact") then
+		local root = activeHumanoid and activeHumanoid.RootPart
+		local flat = Vector3.new(knifeAim.X, 0, knifeAim.Z)
+		if root and not sliding and flat.Magnitude > 0.01 then
+			local frame = root.CFrame
+			local forward = frame.LookVector
+			local yaw = math.atan2(forward:Cross(flat.Unit).Y, forward:Dot(flat.Unit))
+			local turn = CFrame.Angles(0, yaw * (1 - math.exp(-20 * deltaTime)), 0)
+			root.CFrame = turn * frame.Rotation + frame.Position
+		end
 	end
 	if hud then
 		hud.Enabled = not blocked
@@ -774,7 +839,8 @@ local function updatePresentation(deltaTime: number)
 				* CFrame.Angles(math.rad((-18 + math.sin(progress * math.pi * 2) * 2) * reloadPose), 0, 0)
 			local visualOffset = reloadOffset * recoilOffset
 			if IS_MELEE then
-				visualOffset = getKnifeSwing(os.clock() - swingStartedAt)
+				offset = getKnifePose(os.clock() - knifeStartedAt)
+				visualOffset = CFrame.identity
 			end
 			model:PivotTo(camera.CFrame * offset * visualOffset)
 			setRealToolVisibility(false)
@@ -799,7 +865,8 @@ local function resetEquipment()
 	alignedAt = nil
 	aimAlpha = 0
 	reloadPose = 0
-	swingStartedAt = -math.huge
+	knifeMode = nil
+	knifeAim = nil
 	recoil = 0
 	RunService:UnbindFromRenderStep(RENDER_STEP)
 	setKnifeArmHidden(false)
@@ -833,6 +900,14 @@ local function resetEquipment()
 		camera.FieldOfView = originalFov
 	end
 end
+
+local function refreshViewmodelSkin()
+	if viewmodel then
+		WeaponSkins.apply(viewmodel, tool:GetAttribute("SkinId") or "Default")
+	end
+end
+
+tool:GetAttributeChangedSignal("SkinId"):Connect(refreshViewmodelSkin)
 
 tool.Equipped:Connect(function()
 	if equipped then
@@ -870,6 +945,7 @@ tool.Equipped:Connect(function()
 	releasePresentation.OnInvoke = resetEquipment
 	releasePresentation.Parent = newHud
 	viewmodel = createViewmodel()
+	refreshViewmodelSkin()
 	RunService:BindToRenderStep(RENDER_STEP, Enum.RenderPriority.Camera.Value + 1, updatePresentation)
 end)
 
@@ -887,12 +963,7 @@ tool.Activated:Connect(function()
 		return
 	end
 	if IS_MELEE then
-		local now = os.clock()
-		if now >= nextSwingAt then
-			nextSwingAt = now + FIRE_INTERVAL
-			swingStartedAt = now
-			fireEvent:FireServer()
-		end
+		startKnifeAttack("Slash")
 		return
 	end
 	if tool:GetAttribute("ReloadEndsAt") > 0 then
@@ -924,9 +995,12 @@ end)
 UserInputService.InputBegan:Connect(function(input, processed)
 	if input.KeyCode == Enum.KeyCode.R and not processed then
 		requestReload()
-	elseif input.UserInputType == Enum.UserInputType.MouseButton2 and not isRouletteBlockingInput()
-		and not IS_MELEE and tool:GetAttribute("ReloadEndsAt") == 0 then
-		setAiming(true)
+	elseif input.UserInputType == Enum.UserInputType.MouseButton2 and equipped and not isRouletteBlockingInput() then
+		if IS_MELEE then
+			startKnifeAttack("Stab")
+		elseif tool:GetAttribute("ReloadEndsAt") == 0 then
+			setAiming(true)
+		end
 	end
 end)
 
