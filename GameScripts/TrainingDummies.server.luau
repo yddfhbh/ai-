@@ -27,14 +27,28 @@ local R15_BODY_PARTS = {
 	"RightFoot",
 }
 
+local arena = workspace:WaitForChild("ArenaMap")
+local floor = arena:FindFirstChild("ArenaFloor") or arena:FindFirstChild("Floor")
+if not arena:IsA("Model") or not floor or not floor:IsA("BasePart") then
+	warn("[TrainingDummies] Combat arena floor is unavailable.")
+	return
+end
+if arena:FindFirstChild(DUMMY_FOLDER_NAME) then
+	return
+end
+
 local oldFolder = workspace:FindFirstChild(DUMMY_FOLDER_NAME)
-if oldFolder then
+if oldFolder and oldFolder:IsA("Folder") then
 	oldFolder:Destroy()
 end
 
 local dummyFolder = Instance.new("Folder")
 dummyFolder.Name = DUMMY_FOLDER_NAME
-dummyFolder.Parent = workspace
+dummyFolder.Parent = arena
+
+local function arenaIsReady(): boolean
+	return arena.Parent == workspace and floor.Parent == arena and dummyFolder.Parent == arena
+end
 
 local function applyDummyColors(description: HumanoidDescription)
 	-- Keep the valid R15 body asset IDs, but make the target easy to see.
@@ -85,32 +99,29 @@ local function getDummyDescription(): HumanoidDescription
 	return emptyDescription
 end
 
-local function getPracticeCFrames(): { CFrame }
-	local spawnLocation = workspace:FindFirstChildWhichIsA("SpawnLocation", true)
-	local spawnCFrame = spawnLocation and spawnLocation.CFrame or CFrame.new(0, 0, 0)
-	local spawnPosition = spawnLocation and spawnLocation.Position or Vector3.new(0, 0, 0)
-	local forward = spawnCFrame.LookVector
-	local right = spawnCFrame.RightVector
-	local center = spawnPosition + forward * 18
+local practiceOffsets = { -8, 0, 8 }
 
-	local function faceSpawn(offset: number): CFrame
-		local location = center + right * offset
-		local target = Vector3.new(spawnPosition.X, location.Y, spawnPosition.Z)
-		return CFrame.lookAt(location, target)
-	end
-
-	return {
-		faceSpawn(-8),
-		faceSpawn(0),
-		faceSpawn(8),
-	}
+local function getPracticeCFrame(index: number): CFrame
+	local surface = floor.CFrame * CFrame.new(0, floor.Size.Y / 2, 0)
+	local location = surface:PointToWorldSpace(Vector3.new(practiceOffsets[index], 0, -18))
+	return CFrame.lookAt(location, surface.Position)
 end
 
-local function alignFeetToGround(model: Model, groundY: number)
-	local boundsCFrame, boundsSize = model:GetBoundingBox()
-	local lowestPoint = boundsCFrame.Position.Y - boundsSize.Y / 2
-	local correction = groundY - lowestPoint + 0.05
-	model:PivotTo(model:GetPivot() + Vector3.new(0, correction, 0))
+local function alignFeetToGround(model: Model, groundY: number): boolean
+	local left = model:FindFirstChild("LeftFoot")
+	local right = model:FindFirstChild("RightFoot")
+	if not left or not left:IsA("BasePart") or not right or not right:IsA("BasePart") then
+		return false
+	end
+	local function footBottom(foot: BasePart): number
+		local frame, size = foot.CFrame, foot.Size
+		local halfHeight = (math.abs(frame.RightVector.Y) * size.X
+			+ math.abs(frame.UpVector.Y) * size.Y + math.abs(frame.LookVector.Y) * size.Z) / 2
+		return frame.Position.Y - halfHeight
+	end
+	local lowestPoint = math.min(footBottom(left), footBottom(right))
+	model:PivotTo(model:GetPivot() + Vector3.new(0, groundY - lowestPoint + 0.02, 0))
+	return true
 end
 
 local function auditAndPrepareModel(model: Model, index: number, humanoid: Humanoid, root: BasePart)
@@ -129,7 +140,7 @@ local function auditAndPrepareModel(model: Model, index: number, humanoid: Human
 					object.LocalTransparencyModifier
 				))
 			end
-			object.Transparency = 0
+			object.Transparency = if object == root then 1 else 0
 			object.LocalTransparencyModifier = 0
 			object.CanQuery = true
 			object.CanCollide = false
@@ -193,19 +204,14 @@ local function auditAndPrepareModel(model: Model, index: number, humanoid: Human
 	humanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
 end
 
-local function addHealthDisplay(model: Model, humanoid: Humanoid)
-	local head = model:WaitForChild("Head", 10)
-	if not head or not head:IsA("BasePart") then
-		warn("[TrainingDummies] Cannot add health display because Head is missing in " .. model.Name)
-		return
-	end
-
+local function addHealthDisplay(head: BasePart, humanoid: Humanoid)
 	local billboard = Instance.new("BillboardGui")
 	billboard.Name = "DummyHealthDisplay"
 	billboard.Adornee = head
-	billboard.AlwaysOnTop = true
+	billboard.AlwaysOnTop = false
+	billboard.MaxDistance = 80
 	billboard.Size = UDim2.fromOffset(180, 55)
-	billboard.StudsOffset = Vector3.new(0, 3.5, 0)
+	billboard.StudsOffsetWorldSpace = Vector3.new(0, head.Size.Y / 2 + 0.9, 0)
 	billboard.Parent = head
 
 	local nameLabel = Instance.new("TextLabel")
@@ -250,7 +256,11 @@ local function addHealthDisplay(model: Model, humanoid: Humanoid)
 	updateHealthBar(humanoid.Health)
 end
 
-local function createDummy(index: number, spawnCFrame: CFrame, description: HumanoidDescription, groundY: number)
+local function createDummy(index: number, description: HumanoidDescription): boolean
+	local name = "TrainingDummy" .. index
+	if not arenaIsReady() or dummyFolder:FindFirstChild(name) then
+		return false
+	end
 	local ok, result = pcall(function()
 		return Players:CreateHumanoidModelFromDescriptionAsync(description, Enum.HumanoidRigType.R15)
 	end)
@@ -265,50 +275,50 @@ local function createDummy(index: number, spawnCFrame: CFrame, description: Huma
 	end
 
 	local model = result
-	model.Name = "TrainingDummy" .. index
+	if not arenaIsReady() or dummyFolder:FindFirstChild(name) then
+		model:Destroy()
+		return false
+	end
+	model.Name = name
 	model:SetAttribute("IsTrainingDummy", true)
 	model:SetAttribute("DummyIndex", index)
-	model.Parent = dummyFolder
-	model:PivotTo(spawnCFrame)
 
 	local humanoid = model:FindFirstChildOfClass("Humanoid")
-	local root = model:FindFirstChild("HumanoidRootPart", true)
-	if not humanoid or not root or not root:IsA("BasePart") then
-		warn(("[TrainingDummies][%d] Model is missing Humanoid or HumanoidRootPart."):format(index))
+	local root = model:FindFirstChild("HumanoidRootPart")
+	local head = model:FindFirstChild("Head")
+	if not humanoid or not root or not root:IsA("BasePart") or not head or not head:IsA("BasePart") then
+		warn(("[TrainingDummies][%d] Model is missing Humanoid, HumanoidRootPart, or Head."):format(index))
 		model:Destroy()
 		return false
 	end
 
-	alignFeetToGround(model, groundY)
+	local spawnFrame = getPracticeCFrame(index)
+	model:PivotTo(spawnFrame)
+	if not alignFeetToGround(model, spawnFrame.Position.Y) then
+		warn(("[TrainingDummies][%d] Model is missing R15 feet."):format(index))
+		model:Destroy()
+		return false
+	end
+
 	humanoid.MaxHealth = DUMMY_HEALTH
 	humanoid.Health = DUMMY_HEALTH
 	auditAndPrepareModel(model, index, humanoid, root)
-	addHealthDisplay(model, humanoid)
-
-	local handledDeath = false
-	humanoid.Died:Connect(function()
-		if handledDeath then
-			return
-		end
-		handledDeath = true
+	addHealthDisplay(head, humanoid)
+	humanoid.Died:Once(function()
+		if not arenaIsReady() or model.Parent ~= dummyFolder then return end
 		CoinService.DropCoins(root.Position, 3)
 		model:Destroy()
-		task.delay(RESPAWN_DELAY, function()
-			createDummy(index, spawnCFrame, description, groundY)
-		end)
+		task.delay(RESPAWN_DELAY, createDummy, index, description)
 	end)
-
+	model.Parent = dummyFolder
 	return true
 end
 
-local spawnLocation = workspace:FindFirstChildWhichIsA("SpawnLocation", true)
-local groundY = spawnLocation and spawnLocation.Position.Y or 0
 local descriptions = getDummyDescription()
-local positions = getPracticeCFrames()
 local createdCount = 0
 
 for index = 1, DUMMY_COUNT do
-	if createDummy(index, positions[index], descriptions, groundY) then
+	if createDummy(index, descriptions) then
 		createdCount += 1
 	end
 end

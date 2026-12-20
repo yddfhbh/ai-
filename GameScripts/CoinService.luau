@@ -37,16 +37,19 @@ local function collectCoin(coin: BasePart, hit: BasePart)
 	end
 
 	local player = Players:GetPlayerFromCharacter(character)
-	if not player then
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if not player or player.Character ~= character or not humanoid or humanoid.Health <= 0
+		or player:GetAttribute("MatchState") ~= "Playing" then
 		return
 	end
 
-	coin:SetAttribute("Collected", true)
-	local leaderstats = player:FindFirstChild("leaderstats")
-	local score = leaderstats and leaderstats:FindFirstChild("Score")
-	if score and score:IsA("IntValue") then
-		score.Value += 1
+	local stats = player:FindFirstChild("leaderstats")
+	local coins = stats and stats:FindFirstChild("WeaponCoins")
+	if not coins or not coins:IsA("IntValue") then
+		return
 	end
+	coin:SetAttribute("Collected", true)
+	coins.Value += 1
 	coin:Destroy()
 end
 

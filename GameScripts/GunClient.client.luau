@@ -75,13 +75,44 @@ local VIEWMODEL_POSES = {
 		hip = CFrame.new(0.47, -0.34, -2.05),
 		muzzle = Vector3.new(0, 0.07, -2.04),
 	},
+	MachinePistol = {
+		hip = CFrame.new(0.46, -0.31, -1.56),
+		notch = Vector3.new(0, 0.17, 0.19),
+		frontSightZ = -0.58,
+		worldScale = 0.55,
+	},
+	Revolver = {
+		hip = CFrame.new(0.46, -0.31, -1.62),
+		notch = Vector3.new(0, 0.25, 0.20),
+		frontSightZ = -0.98,
+		worldScale = 0.55,
+	},
+	LMG = {
+		hip = CFrame.new(0.52, -0.36, -1.98),
+		notch = Vector3.new(0, 0.24, 0.22),
+		frontSightZ = -1.81,
+		worldScale = 0.50,
+	},
+	PulseRifle = {
+		hip = CFrame.new(0.48, -0.32, -1.88),
+		notch = Vector3.new(0, 0.23, 0.20),
+		frontSightZ = -1.48,
+		worldScale = 0.52,
+	},
 }
 local pose = VIEWMODEL_POSES[tool.Name]
 local ADS_OFFSET = pose.notch and CFrame.new(Vector3.new(0, 0, -1.12) - pose.notch) or pose.hip
-local FLASH_COLOR = Color3.fromRGB(255, 180, 35)
-local TRACER_COLOR = Color3.fromRGB(255, 240, 120)
+local FLASH_COLOR = tool:GetAttribute("FlashColor") or Color3.fromRGB(255, 180, 35)
+local TRACER_COLOR = tool:GetAttribute("TracerColor") or Color3.fromRGB(255, 240, 120)
+
+local function isCombatPhase(): boolean
+	local phase = player:GetAttribute("MatchState")
+	return phase == "Playing" or phase == "DuelPlaying"
+end
 
 local equipped = false
+local combatConnections: { RBXScriptConnection } = {}
+local connectCombatInput
 local aiming = false
 local aimAlpha = 0
 local recoil = 0
@@ -109,6 +140,7 @@ local function setKnifeArmHidden(hidden: boolean)
 			if limb and limb:IsA("BasePart") then
 				if hiddenKnifeLimbParts[limb] == nil then
 					hiddenKnifeLimbParts[limb] = limb.LocalTransparencyModifier
+					limb:SetAttribute("ArsenalHiddenBodyTransparency", limb.LocalTransparencyModifier)
 				end
 				limb.LocalTransparencyModifier = 1
 			end
@@ -117,6 +149,7 @@ local function setKnifeArmHidden(hidden: boolean)
 		for limb, oldTransparency in hiddenKnifeLimbParts do
 			if limb.Parent then
 				limb.LocalTransparencyModifier = oldTransparency
+				limb:SetAttribute("ArsenalHiddenBodyTransparency", nil)
 			end
 			hiddenKnifeLimbParts[limb] = nil
 		end
@@ -195,7 +228,18 @@ local function makeHud(requestReload: () -> ())
 	local newHud = Instance.new("ScreenGui")
 	newHud.Name = "GunHUD"
 	newHud.IgnoreGuiInset = true
-	newHud.ResetOnSpawn = false
+	newHud.ResetOnSpawn = true
+	newHud:SetAttribute("OriginalFov", originalFov)
+	newHud:SetAttribute("OriginalMouseSensitivity", originalMouseSensitivity)
+	newHud:SetAttribute("OriginalAutoRotate", originalAutoRotate)
+	local source = Instance.new("ObjectValue")
+	source.Name = "SourceTool"
+	source.Value = tool
+	source.Parent = newHud
+	local body = Instance.new("ObjectValue")
+	body.Name = "SourceHumanoid"
+	body.Value = activeHumanoid
+	body.Parent = newHud
 	newHud.Parent = playerGui
 	if HAS_SCOPE then
 		makeScope(newHud)
@@ -468,17 +512,47 @@ local VIEWMODEL_BUILDERS = {
 	BasicSniper = buildSniperViewmodel,
 }
 
+-- Use the Tool geometry for both perspectives and apply the current skin after creation.
+local function buildToolViewmodel(model: Model, scale: number): (BasePart, Vector3)
+	local handle = tool:WaitForChild("Handle") :: BasePart
+	local worldMuzzle = handle:WaitForChild("Muzzle") :: Attachment
+	local visualHandle = nil
+	for _, part in tool:GetChildren() do
+		if part:IsA("Part") then
+			local offset = handle.CFrame:ToObjectSpace(part.CFrame)
+			local baseMaterial = part:GetAttribute("SkinBaseMaterial")
+			local visual = makeVisualPart(part.Name, part.Size * scale,
+				CFrame.new(offset.Position * scale) * offset.Rotation,
+				part:GetAttribute("SkinBaseColor") or part.Color,
+				if baseMaterial then Enum.Material[baseMaterial] else part.Material)
+			visual.Shape = part.Shape
+			visual.Parent = model
+			if part == handle then
+				visualHandle = visual
+			end
+		end
+	end
+	return assert(visualHandle), worldMuzzle.Position * scale
+end
+
 local function createViewmodel(): Model
 	local model = Instance.new("Model")
 	model.Name = tool.Name .. "Viewmodel"
+	model:SetAttribute("ArsenalViewmodelOwner", player.UserId)
 	model.WorldPivot = CFrame.identity
-	local barrel = VIEWMODEL_BUILDERS[tool.Name](model)
+	local barrel, muzzlePosition
+	if pose.worldScale then
+		barrel, muzzlePosition = buildToolViewmodel(model, pose.worldScale)
+	else
+		barrel = VIEWMODEL_BUILDERS[tool.Name](model)
+		muzzlePosition = pose.muzzle
+	end
 	if IS_MELEE then
 		return model
 	end
 	local muzzle = Instance.new("Attachment")
 	muzzle.Name = "VisualMuzzle"
-	muzzle.Position = barrel.CFrame:PointToObjectSpace(pose.muzzle)
+	muzzle.Position = barrel.CFrame:PointToObjectSpace(muzzlePosition)
 	muzzle.Parent = barrel
 	viewmodelMuzzle = muzzle
 	if HAS_SCOPE then
@@ -512,6 +586,7 @@ local function restoreScopeBody()
 	for part, original in hiddenScopeParts do
 		if part.Parent then
 			part.LocalTransparencyModifier = original
+			part:SetAttribute("ArsenalHiddenBodyTransparency", nil)
 		end
 	end
 	table.clear(hiddenScopeParts)
@@ -522,6 +597,7 @@ local function hideScopeBody(character: Model)
 		if object:IsA("BasePart") and not object:FindFirstAncestorOfClass("Tool") then
 			if hiddenScopeParts[object] == nil then
 				hiddenScopeParts[object] = object.LocalTransparencyModifier
+				object:SetAttribute("ArsenalHiddenBodyTransparency", object.LocalTransparencyModifier)
 			end
 			object.LocalTransparencyModifier = 1
 		end
@@ -860,6 +936,8 @@ local function resetEquipment()
 		return
 	end
 	equipped = false
+	for _, connection in combatConnections do connection:Disconnect() end
+	table.clear(combatConnections)
 	triggerHeld = false
 	queuedShotAt = nil
 	alignedAt = nil
@@ -909,155 +987,181 @@ end
 
 tool:GetAttributeChangedSignal("SkinId"):Connect(refreshViewmodelSkin)
 
-tool.Equipped:Connect(function()
-	if equipped then
-		return
-	end
+local function tryEquip()
+	if equipped or not isCombatPhase() then return end
 	local character = player.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-	if not humanoid or humanoid.Health <= 0 then
-		return
+	if not humanoid or humanoid.Health <= 0 or tool.Parent ~= character then return end
+	if pose.worldScale then
+		local handle = tool:FindFirstChild("Handle")
+		if not handle or not handle:FindFirstChild("Muzzle") then return end
 	end
+
 	local previousHud = playerGui:FindFirstChild("GunHUD")
-	local release = previousHud and previousHud:FindFirstChild("Release")
-	if release and release:IsA("BindableFunction") then
-		release:Invoke()
+	if previousHud then
+		local source = previousHud:FindFirstChild("SourceTool")
+		local release = previousHud:FindFirstChild("Release")
+		if source and source.Value and source.Value.Parent == character and release and release:IsA("BindableFunction") then
+			release:Invoke()
+		else
+			local oldModel = previousHud:FindFirstChild("LocalViewmodel")
+			if oldModel and oldModel.Value then oldModel.Value:Destroy() end
+			previousHud:Destroy()
+		end
 	end
-	if tool.Parent ~= character or humanoid.Health <= 0 then
-		return
-	end
+	if equipped or not isCombatPhase() or tool.Parent ~= character or humanoid.Health <= 0 then return end
 
 	equipped = true
 	activeHumanoid = humanoid
 	originalAutoRotate = humanoid.AutoRotate
-	if not IS_MELEE then
-		humanoid.AutoRotate = false
-	end
+	if not IS_MELEE then humanoid.AutoRotate = false end
 	deathConnection = humanoid.Died:Connect(resetEquipment)
 	local camera = workspace.CurrentCamera
-	if camera then
-		originalFov = camera.FieldOfView
-	end
+	if camera then originalFov = camera.FieldOfView end
 	originalMouseSensitivity = UserInputService.MouseDeltaSensitivity
+
 	local newHud = makeHud(requestReload)
 	local releasePresentation = Instance.new("BindableFunction")
 	releasePresentation.Name = "Release"
 	releasePresentation.OnInvoke = resetEquipment
 	releasePresentation.Parent = newHud
 	viewmodel = createViewmodel()
+	local modelReference = Instance.new("ObjectValue")
+	modelReference.Name = "LocalViewmodel"
+	modelReference.Value = viewmodel
+	modelReference.Parent = newHud
 	refreshViewmodelSkin()
-	RunService:BindToRenderStep(RENDER_STEP, Enum.RenderPriority.Camera.Value + 1, updatePresentation)
-end)
+	connectCombatInput()
+	RunService:BindToRenderStep(RENDER_STEP, Enum.RenderPriority.Camera.Value + 1, function(deltaTime)
+		if not isCombatPhase() or tool.Parent ~= player.Character or humanoid.Health <= 0 then
+			resetEquipment()
+			return
+		end
+		updatePresentation(deltaTime)
+	end)
+end
 
+connectCombatInput = function()
+	local function listen(signal, callback)
+		table.insert(combatConnections, signal:Connect(callback))
+	end
+	listen(tool.Activated, function()
+		local rouletteGui = playerGui:FindFirstChild("WeaponRouletteGui")
+		if not equipped or isRouletteBlockingInput()
+			or (rouletteGui and rouletteGui:GetAttribute("PointerOverLauncher") == true) then
+			return
+		end
+		if IS_MELEE then
+			startKnifeAttack("Slash")
+			return
+		end
+		if tool:GetAttribute("ReloadEndsAt") > 0 then
+			return
+		end
+		if tool:GetAttribute("Rounds") <= 0 then
+			requestReload()
+			return
+		end
+		if AUTOMATIC then
+			triggerHeld = true
+		else
+			queuedShotAt = os.clock()
+		end
+	end)
+
+	listen(tool.Deactivated, function()
+		triggerHeld = false
+	end)
+
+	listen(UserInputService.WindowFocusReleased, function()
+		triggerHeld = false
+		queuedShotAt = nil
+		if equipped then
+			setAiming(false)
+		end
+	end)
+
+	listen(UserInputService.InputBegan, function(input, processed)
+		if input.KeyCode == Enum.KeyCode.R and not processed then
+			requestReload()
+		elseif input.UserInputType == Enum.UserInputType.MouseButton2 and equipped and not isRouletteBlockingInput() then
+			if IS_MELEE then
+				startKnifeAttack("Stab")
+			elseif tool:GetAttribute("ReloadEndsAt") == 0 then
+				setAiming(true)
+			end
+		end
+	end)
+
+	listen(UserInputService.InputEnded, function(input)
+		if not equipped then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.MouseButton2 then
+			setAiming(false)
+		elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
+			triggerHeld = false
+		end
+	end)
+
+	listen(workspace.ChildAdded, function(effect)
+		if not equipped or not effect:IsA("BasePart") or effect:GetAttribute("GunEffectOwner") ~= player.UserId then
+			return
+		end
+		local camera = workspace.CurrentCamera
+		if camera and isFirstPerson(camera) and not (HAS_SCOPE and aiming) then
+			effect.LocalTransparencyModifier = 1
+			local light = effect:FindFirstChildOfClass("PointLight")
+			if light then
+				light.Enabled = false
+			end
+		end
+	end)
+
+	listen(shotFeedback.OnClientEvent, function(didDamage: boolean, impactPositions: { Vector3 })
+		if not equipped then
+			return
+		end
+		recoil = SHOT_RECOIL
+		if didDamage then
+			showHitmarker()
+		end
+		local camera = workspace.CurrentCamera
+		local muzzle = viewmodelMuzzle
+		if not camera or not muzzle or not viewmodel or viewmodel.Parent ~= workspace or not isFirstPerson(camera) then
+			return
+		end
+
+		local origin = muzzle.WorldPosition
+		local flash = makeVisualPart("ViewmodelMuzzleFlash", Vector3.one * 0.13,
+			CFrame.new(origin), FLASH_COLOR, Enum.Material.Neon)
+		flash.Shape = Enum.PartType.Ball
+		flash.Parent = viewmodel
+		Debris:AddItem(flash, 0.045)
+
+		-- A point-blank impact can be closer than the cosmetic muzzle.
+		for _, hitPosition in impactPositions do
+			local travel = hitPosition - origin
+			if travel:Dot(camera.CFrame.LookVector) > 0.02 then
+				local tracer = makeVisualPart("ViewmodelTracer", Vector3.new(0.023, 0.023, travel.Magnitude),
+					CFrame.lookAlong(origin + travel / 2, travel), TRACER_COLOR, Enum.Material.Neon)
+				tracer.Parent = workspace
+				Debris:AddItem(tracer, 0.06)
+			end
+		end
+	end)
+end
+
+local phaseChanged = player:GetAttributeChangedSignal("MatchState"):Connect(function()
+	if isCombatPhase() then tryEquip() else resetEquipment() end
+end)
+tool.Equipped:Connect(tryEquip)
 tool.Unequipped:Connect(resetEquipment)
 tool:GetPropertyChangedSignal("Parent"):Connect(function()
-	if equipped and tool.Parent ~= player.Character then
-		resetEquipment()
-	end
+	if tool.Parent ~= player.Character then resetEquipment() else tryEquip() end
 end)
-
-tool.Activated:Connect(function()
-	local rouletteGui = playerGui:FindFirstChild("WeaponRouletteGui")
-	if not equipped or isRouletteBlockingInput()
-		or (rouletteGui and rouletteGui:GetAttribute("PointerOverLauncher") == true) then
-		return
-	end
-	if IS_MELEE then
-		startKnifeAttack("Slash")
-		return
-	end
-	if tool:GetAttribute("ReloadEndsAt") > 0 then
-		return
-	end
-	if tool:GetAttribute("Rounds") <= 0 then
-		requestReload()
-		return
-	end
-	if AUTOMATIC then
-		triggerHeld = true
-	else
-		queuedShotAt = os.clock()
-	end
+tool.Destroying:Connect(function()
+	phaseChanged:Disconnect()
+	resetEquipment()
 end)
-
-tool.Deactivated:Connect(function()
-	triggerHeld = false
-end)
-
-UserInputService.WindowFocusReleased:Connect(function()
-	triggerHeld = false
-	queuedShotAt = nil
-	if equipped then
-		setAiming(false)
-	end
-end)
-
-UserInputService.InputBegan:Connect(function(input, processed)
-	if input.KeyCode == Enum.KeyCode.R and not processed then
-		requestReload()
-	elseif input.UserInputType == Enum.UserInputType.MouseButton2 and equipped and not isRouletteBlockingInput() then
-		if IS_MELEE then
-			startKnifeAttack("Stab")
-		elseif tool:GetAttribute("ReloadEndsAt") == 0 then
-			setAiming(true)
-		end
-	end
-end)
-
-UserInputService.InputEnded:Connect(function(input)
-	if not equipped then
-		return
-	end
-	if input.UserInputType == Enum.UserInputType.MouseButton2 then
-		setAiming(false)
-	elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
-		triggerHeld = false
-	end
-end)
-
-workspace.ChildAdded:Connect(function(effect)
-	if not equipped or not effect:IsA("BasePart") or effect:GetAttribute("GunEffectOwner") ~= player.UserId then
-		return
-	end
-	local camera = workspace.CurrentCamera
-	if camera and isFirstPerson(camera) and not (HAS_SCOPE and aiming) then
-		effect.LocalTransparencyModifier = 1
-		local light = effect:FindFirstChildOfClass("PointLight")
-		if light then
-			light.Enabled = false
-		end
-	end
-end)
-
-shotFeedback.OnClientEvent:Connect(function(didDamage: boolean, impactPositions: { Vector3 })
-	if not equipped then
-		return
-	end
-	recoil = SHOT_RECOIL
-	if didDamage then
-		showHitmarker()
-	end
-	local camera = workspace.CurrentCamera
-	local muzzle = viewmodelMuzzle
-	if not camera or not muzzle or not viewmodel or viewmodel.Parent ~= workspace or not isFirstPerson(camera) then
-		return
-	end
-
-	local origin = muzzle.WorldPosition
-	local flash = makeVisualPart("ViewmodelMuzzleFlash", Vector3.one * 0.13,
-		CFrame.new(origin), FLASH_COLOR, Enum.Material.Neon)
-	flash.Shape = Enum.PartType.Ball
-	flash.Parent = viewmodel
-	Debris:AddItem(flash, 0.045)
-
-	-- A point-blank impact can be closer than the cosmetic muzzle.
-	for _, hitPosition in impactPositions do
-		local travel = hitPosition - origin
-		if travel:Dot(camera.CFrame.LookVector) > 0.02 then
-			local tracer = makeVisualPart("ViewmodelTracer", Vector3.new(0.023, 0.023, travel.Magnitude),
-				CFrame.lookAlong(origin + travel / 2, travel), TRACER_COLOR, Enum.Material.Neon)
-			tracer.Parent = workspace
-			Debris:AddItem(tracer, 0.06)
-		end
-	end
-end)
+tryEquip()

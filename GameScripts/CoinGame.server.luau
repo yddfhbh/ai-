@@ -1,5 +1,5 @@
 -- CoinGame.server.luau
--- Creates the initial coins and the player Score leaderboard.
+-- Creates the initial Weapon Coins and combat death drops.
 
 local Players = game:GetService("Players")
 local CoinService = require(script.Parent:WaitForChild("CoinService"))
@@ -13,22 +13,7 @@ local coinPositions = {
 	Vector3.new(-12, 3, 18), Vector3.new(12, 3, 18),
 }
 
-local function setupLeaderstats(player: Player)
-	if player:FindFirstChild("leaderstats") then
-		return
-	end
-
-	local leaderstats = Instance.new("Folder")
-	leaderstats.Name = "leaderstats"
-	leaderstats.Parent = player
-
-	local score = Instance.new("IntValue")
-	score.Name = "Score"
-	score.Value = 0
-	score.Parent = leaderstats
-end
-
-local function connectPlayerCharacter(character: Model)
+local function connectPlayerCharacter(player: Player, character: Model)
 	local humanoid = character:WaitForChild("Humanoid", 10)
 	if not humanoid then
 		return
@@ -36,17 +21,18 @@ local function connectPlayerCharacter(character: Model)
 
 	humanoid.Died:Connect(function()
 		local root = character:FindFirstChild("HumanoidRootPart")
-		if root then
+		if root and player.Character == character and player:GetAttribute("MatchState") == "Playing" then
 			CoinService.DropCoins(root.Position, 3)
 		end
 	end)
 end
 
 local function setupPlayer(player: Player)
-	setupLeaderstats(player)
-	player.CharacterAdded:Connect(connectPlayerCharacter)
+	player.CharacterAdded:Connect(function(character)
+		connectPlayerCharacter(player, character)
+	end)
 	if player.Character then
-		connectPlayerCharacter(player.Character)
+		connectPlayerCharacter(player, player.Character)
 	end
 end
 

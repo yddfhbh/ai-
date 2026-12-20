@@ -97,7 +97,15 @@ local function finish(player: Player, reason: string)
     log(player, "Finished: " .. reason)
 end
 
+local function canSlide(player)
+	local phase = player:GetAttribute("MatchState")
+	return phase == "Playing" or phase == "DuelPlaying"
+end
+
 remote.OnServerEvent:Connect(function(player, requestedDirection)
+	if not canSlide(player) then
+		return
+	end
 	local now = os.clock()
 	if now < (nextRequestAt[player] or 0) then
 		log(player, "Rejected: RateLimited")
@@ -224,7 +232,7 @@ RunService.Heartbeat:Connect(function(deltaTime)
 		local elapsed = now - slide.startedAt
 		local speed = START_SPEED + (math.clamp(slide.humanoid.WalkSpeed, 0, START_SPEED) - START_SPEED)
 			* math.clamp(elapsed / DURATION, 0, 1)
-		local reason = blockedState(slide.humanoid)
+		local reason = not canSlide(player) and "LeftCombat" or blockedState(slide.humanoid)
 		if not reason then
 			if player.Character ~= slide.character or not slide.root:IsDescendantOf(workspace) then
 				reason = "InvalidCharacter"
